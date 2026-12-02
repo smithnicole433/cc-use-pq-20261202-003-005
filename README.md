@@ -15,19 +15,42 @@ python3 -m transferdesk create-master
 python3 -m transferdesk serve
 ```
 
-演示启动回环服务，登记合成机构、人员与车辆，完成起运签认、在途资格暂停及复核，再在指定照护点确认到达。临时目录随演示结束清理。日常实例默认定位本机回环端口 8061。`--db` 和 `--master` 可为不同实例选择独立路径。服务信任本机管理员、系统时钟与文件权限，设备凭据只交付登记的设备持有人。
+演示启动回环服务，登记合成机构、病区、人员与车辆，完成病区当班、院内移床、新病区起运签认、在途资格暂停及复核，再在指定照护点确认到达。临时目录随演示结束清理。日常实例默认定位本机回环端口 8061。`--db` 和 `--master` 可为不同实例选择独立路径。服务信任本机管理员、系统时钟与文件权限，设备凭据只交付登记的设备持有人。
 
 登记员使用 `import-roster` 导入权限为 `0600` 的 UTF-8 JSON。顶层是对象，可含下列表中的数组。每个数组最多 100 项，按名册依赖顺序处理，一项失败则整批回滚。
 
 | 数组 | 每项字段 |
 | --- | --- |
 | `employers` | `code`、`label`、`kind`、`region` |
+| `wards` | `code`、`facility`、`label` |
 | `workers` | `code`、`employer`、`display`、`role` |
 | `vehicles` | `code`、`carrier`、`label`、`capabilities` |
 | `worker_certificates` | `code`、`worker`、`start`、`finish` |
 | `vehicle_certificates` | `code`、`vehicle`、`start`、`finish` |
 
 机构类型包括出发医院等服务机构 `facility`、承运机构 `carrier` 和家庭照护点 `household`。医院岗位有预约人 `planner`、病区交接人 `ward`、接收人 `receiver` 和审计员 `auditor`。承运机构可登记调度员 `dispatcher`、司机 `driver`、随车照护员 `escort` 和审计员。家庭照护点只登记接收人。车辆装备支持 `wheelchair`、`stretcher`、`lift`。
+
+## 病区当班与院内移床
+
+医院可在名册的 `wards` 中登记内部病区；没有该病区配置的医院仍按原流程办理，病区交接人代表全院。配置了病区的医院由预约人用 `start-duty`（正文 `ward`、`worker`、`duty`）安排某病区的当班经办人，用 `end-duty`（正文 `duty`）结束当班。同一人员同一时刻只能在一个病区当班；把同一人员安排到新病区会自动结束其上一段当班，夜班交接因此不留空档。当班判断以签认时刻为准。
+
+预约人在 `request-trip` 中可用可选 `ward` 把仍由医院照护的转运关联到当前病区；已建转运可用 `link-ward`（`trip`、`version`、`ward`）补关联，但关联后只能通过院内移床变更责任病区。
+
+院内移床是原病区与接收病区之间的双边签认：
+
+| 操作 | 正文与条件 |
+| --- | --- |
+| `open-ward-move` | 当前责任病区的当班经办人提交 `trip`、`version`、`move`、`to_ward` 和同一 `patient_alias`；接收病区当时必须有当班人 |
+| `confirm-ward-move` | 接收病区当班人提交 `move` 和现场核对的 `patient_alias`，双方代号一致才完成 |
+| `abort-ward-move` | 发起人用 `move` 撤回自己未完成的移床 |
+| `pending-ward-moves` | 病区查待接收移床，只返回必要的待接收字段，不含患者代号 |
+| `list-move-receipts` | 按 `trip` 分页查冻结的移床回执 |
+
+移床两边都确认前，接收病区只收到必要的待接收信息（转运、两侧病区、双方经办和期限），接收人到场后用现场代号签认。移床完成时冻结 `ward_move_receipts` 回执，更新转运的当前病区，并作废旧病区尚未完成的起运仪式：只有新病区的当班经办人能重新发起起运，旧病区未完成的签认不能再把患者放给车队。岗位、申请窗口和装备均未变化时，原班组的到岗确认继续有效，无需重新派遣。
+
+起运签认与移床确认可能同时到达。所有写操作在同一 SQLite 立即事务内串行裁定，照护边界只有一个结果：起运先完成则未完成的移床立即作废，行程不再改变；移床先完成则旧起运仪式作废，接收车队必须取得新病区当班人的签认。此前合法完成的起运回执和重复确认保持原样。
+
+病区只能查看自己当期当班病区有权办理的患者代号，以及自己实际完成过的移床/起运历史；医院预约人仍可查阅整趟转运。`inspect` 离线对账同时校验移床回执链、当班责任边界和审计事件。
 
 时间都是 UTC Unix 秒，以半开区间计算。预约窗口最长 12 小时，最晚可安排在当前时间之后 14 天。窗口重叠的转运不可占用同一位司机、随车照护员或车辆。已经承接但尚未交付的转运继续占用资源，哪怕原计划窗口已过。人员和车辆资格须覆盖派遣时核定的剩余计划区间，签认当下也需要有效。重新签认时会以当时登记的资格和照护事实为准。
 
@@ -45,9 +68,13 @@ python3 -m transferdesk serve
 
 | 操作 | 正文与条件 |
 | --- | --- |
-| `request-trip` | `code`、`destination`、`receiver`、`patient_alias`、`carrier`、`window_start`、`window_end`、`equipment` |
+| `request-trip` | `code`、`destination`、`receiver`、`patient_alias`、`carrier`、`window_start`、`window_end`、`equipment`，可选 `ward` |
 | `amend-trip` | 起运前提交 `trip`、`version`、`carrier`、`receiver`、`window_start`、`window_end` 和 `equipment` |
 | `cancel-trip` | 本机构的预约人用 `trip`、`version` 和 `reason` 取消尚未起运的转运 |
+| `link-ward` | 预约人用 `trip`、`version`、`ward` 把未关联病区的转运关联到本医院当前病区 |
+| `start-duty`、`end-duty` | 预约人用 `ward`、`worker`、`duty` 安排当班，或用 `duty` 结束当班 |
+| `open-ward-move`、`confirm-ward-move`、`abort-ward-move` | 院内移床的发起、现场代号签认与撤回 |
+| `pending-ward-moves`、`list-move-receipts` | 病区待接收移床清单与冻结移床回执 |
 | `assign-crew` | `trip`、`version`、新 `plan`、`driver`、`escort`、`vehicle` |
 | `release-crew` | 调度员用 `trip`、`version`、`plan` 和撤回原因，释放起运前派遣。原因可选 `crew_unavailable`、`vehicle_not_present`、`schedule_conflict` |
 | `acknowledge` | 两名乘务人员分别提交 `trip` 和 `plan` |
@@ -60,7 +87,7 @@ python3 -m transferdesk serve
 | `list-receipts` | `trip` 必填，可按回执序号 `after` 和 `limit` 查询 |
 | `pending-stamps`、`view-audit` | 可选 `after` 和 `limit`，审计记录限定本方机构 |
 
-交接种类包括起运 `pickup` 和到达 `arrival`。病区只能把起运签认发给现任随车照护员。到达签认由现任随车照护员发给预先指定的接收人。两个阶段都要核对患者代号；系统仅在最相关环节向有权交接的人显示代号。签认发起后仍要在接收时重新核验原发起人的设备与资格。接收一经确认，责任、版本、回执和事件统一提交。
+交接种类包括起运 `pickup` 和到达 `arrival`。病区只能把起运签认发给现任随车照护员；在配置了内部病区的医院，只有转运当前责任病区的当班经办人能发起起运。到达签认由现任随车照护员发给预先指定的接收人。两个阶段都要核对患者代号；系统仅在最相关环节向有权交接的人显示代号。签认发起后仍要在接收时重新核验原发起人的设备与资格。接收一经确认，责任、版本、回执和事件统一提交。
 
 ## 暂缓与对账
 

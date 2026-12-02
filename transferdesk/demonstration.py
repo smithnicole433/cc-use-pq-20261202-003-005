@@ -31,6 +31,7 @@ def roster(now):
     people = [
         ("ward-planner", "demo-facility", "planner"),
         ("ward-assister", "demo-facility", "ward"),
+        ("ward-receiver", "demo-facility", "ward"),
         ("facility-auditor", "demo-facility", "auditor"),
         ("carrier-desk", "demo-carrier", "dispatcher"),
         ("carrier-driver", "demo-carrier", "driver"),
@@ -41,6 +42,10 @@ def roster(now):
         "employers": [
             {"code": code, "label": label, "kind": kind, "region": "demo-region"}
             for code, label, kind in entities
+        ],
+        "wards": [
+            {"code": "demo-ward-a", "facility": "demo-facility", "label": "住院病区甲"},
+            {"code": "demo-ward-b", "facility": "demo-facility", "label": "出院等待区乙"},
         ],
         "workers": [
             {"code": code, "employer": employer, "role": role, "display": f"合成人员 {code}"}
@@ -64,10 +69,17 @@ def ensure(condition, problem):
 
 
 def play(gateway, client, now):
+    client["ward-planner"].execute("start-duty", "duty-a", {
+        "ward": "demo-ward-a", "worker": "ward-assister", "duty": "duty-ward-a",
+    })
+    client["ward-planner"].execute("start-duty", "duty-b", {
+        "ward": "demo-ward-b", "worker": "ward-receiver", "duty": "duty-ward-b",
+    })
     request = {
         "code": "demo-trip", "destination": "demo-home", "receiver": "home-receiver",
         "patient_alias": "samplea097", "carrier": "demo-carrier",
         "window_start": now, "window_end": now + 1200, "equipment": ["stretcher"],
+        "ward": "demo-ward-a",
     }
     trip = client["ward-planner"].execute("request-trip", "create-order", request)
     assign = {"trip": "demo-trip", "version": trip["version"], "plan": "plan-first",
@@ -77,13 +89,43 @@ def play(gateway, client, now):
     client["carrier-driver"].execute("acknowledge", "arrived-driver", involvement)
     ready = client["carrier-escort"].execute("acknowledge", "arrived-escort", involvement)
     ensure(ready["stage"] == "ready", "两名乘务人员均已签名后案件仍未就绪")
-    begin = {"trip": "demo-trip", "version": ready["version"], "ceremony": "bedside-release",
+    inbox = client["ward-receiver"].execute("pending-ward-moves", "empty-inbox", {})
+    ensure(inbox["items"] == [], "接收病区在移床发起前不应收到待接收信息")
+    client["ward-assister"].execute("open-ward-move", "start-move", {
+        "trip": "demo-trip", "version": ready["version"], "move": "bed-move-demo",
+        "to_ward": "demo-ward-b", "patient_alias": "samplea097",
+    })
+    waiting = client["ward-receiver"].execute("pending-ward-moves", "move-inbox", {})
+    ensure(waiting["items"][0]["code"] == "bed-move-demo"
+           and "patient_alias" not in waiting["items"][0], "待接收信息只应包含必要字段")
+    moved = client["ward-receiver"].execute("confirm-ward-move", "confirm-move", {
+        "move": "bed-move-demo", "patient_alias": "samplea097",
+    })
+    ensure(moved["to_ward"] == "demo-ward-b", "院内移床未落到接收病区")
+    begin = {"trip": "demo-trip", "version": moved["new_version"], "ceremony": "bedside-release",
              "kind": "pickup", "patient_alias": "samplea097"}
-    client["ward-assister"].execute("open-custody", "start-release", begin)
+    try:
+        client["ward-assister"].execute("open-custody", "old-ward-denied", begin)
+    except Fault as exc:
+        ensure(exc.code == "forbidden", "旧病区当班人不应还能发起起运")
+    else:
+        raise RuntimeError("移床后旧病区仍可发起起运")
+    begin = {"trip": "demo-trip", "version": moved["new_version"], "ceremony": "bedside-release",
+             "kind": "pickup", "patient_alias": "samplea097"}
+    client["ward-receiver"].execute("open-custody", "start-release", begin)
     payload = {"ceremony": "bedside-release", "patient_alias": "samplea097"}
     pickup = client["carrier-escort"].execute("confirm-custody", "receive-release", payload)
     ensure(client["carrier-escort"].execute("confirm-custody", "receive-release", payload) == pickup,
            "原起运确认无法安全重试")
+    try:
+        client["ward-assister"].execute("open-ward-move", "move-after-pickup", {
+            "trip": "demo-trip", "version": pickup["new_version"], "move": "too-late-move",
+            "to_ward": "demo-ward-b", "patient_alias": "samplea097",
+        })
+    except Fault as exc:
+        ensure(exc.code == "care_boundary_fixed", "起运后移床应被照护边界规则拒绝")
+    else:
+        raise RuntimeError("起运完成后仍允许移床")
     in_care = client["carrier-desk"].execute("view-trip", "look-before-hold", {"trip": "demo-trip"})
     gate = gateway.enable("vehicle", "demo-van", False)
     ensure(gate["affected_trips"] == ["demo-trip"], "在途资格停止未通知照护链")
@@ -114,7 +156,7 @@ def play(gateway, client, now):
     proof = gateway.inspect()
     ensure(proof["ok"] and view["stage"] == "delivered" and view["custody_org"] == "demo-home",
            "到达阶段或离线核验有误")
-    return {"final": view, "pickup": pickup, "arrival": arrival,
+    return {"final": view, "pickup": pickup, "arrival": arrival, "ward_move": moved,
             "interruption": {"holder": held["custody_org"], "reason": held["hold_reason"]}, "audit": proof}
 
 

@@ -27,7 +27,9 @@ class Credentials(Scenario):
         self.fault("request_reused", self.act, "ward-planner", "request-trip",
                    self.trip_document(equipment=["lift"]), "resend-trip")
         with self.database.transaction() as cx:
-            count = cx.execute("SELECT count(*) FROM actions WHERE worker='ward-planner'").fetchone()[0]
+            count = cx.execute(
+                "SELECT count(*) FROM actions WHERE worker='ward-planner' AND identifier='resend-trip'",
+            ).fetchone()[0]
         self.assertEqual(count, 1)
         self.assertTrue(renewed_gateway.inspect()["ok"])
 

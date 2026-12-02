@@ -6,7 +6,7 @@ import sqlite3
 
 from .contract import Fault
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE employers(
     code TEXT PRIMARY KEY,
@@ -15,6 +15,22 @@ CREATE TABLE employers(
     region TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))
 );
+CREATE TABLE wards(
+    code TEXT PRIMARY KEY,
+    facility TEXT NOT NULL REFERENCES employers(code),
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX ward_facility_idx ON wards(facility,code);
+CREATE TABLE ward_duties(
+    code TEXT PRIMARY KEY,
+    ward TEXT NOT NULL REFERENCES wards(code),
+    worker TEXT NOT NULL REFERENCES workers(code),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER
+);
+CREATE INDEX ward_duty_ward_idx ON ward_duties(ward,ended_at);
+CREATE UNIQUE INDEX ward_duty_one_open ON ward_duties(worker) WHERE ended_at IS NULL;
 CREATE TABLE workers(
     code TEXT PRIMARY KEY,
     employer TEXT NOT NULL REFERENCES employers(code),
@@ -87,6 +103,7 @@ CREATE TABLE trips(
     current_plan TEXT REFERENCES plans(code),
     custody_org TEXT NOT NULL REFERENCES employers(code),
     custody_worker TEXT REFERENCES workers(code),
+    current_ward TEXT REFERENCES wards(code),
     suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1)),
     suspend_reason TEXT,
     created_at INTEGER NOT NULL,
@@ -136,6 +153,7 @@ CREATE TABLE ceremonies(
     starter_badge TEXT NOT NULL REFERENCES badges(code),
     starter_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
     counterpart TEXT NOT NULL REFERENCES workers(code),
+    ward TEXT REFERENCES wards(code),
     started_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('open','completed','void')),
@@ -143,6 +161,45 @@ CREATE TABLE ceremonies(
     reason TEXT
 );
 CREATE UNIQUE INDEX ceremony_one_open ON ceremonies(trip) WHERE state='open';
+CREATE TABLE ward_moves(
+    code TEXT PRIMARY KEY,
+    trip TEXT NOT NULL REFERENCES trips(code),
+    trip_version INTEGER NOT NULL,
+    from_ward TEXT NOT NULL REFERENCES wards(code),
+    to_ward TEXT NOT NULL REFERENCES wards(code),
+    starter TEXT NOT NULL REFERENCES workers(code),
+    starter_badge TEXT NOT NULL REFERENCES badges(code),
+    starter_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
+    starter_epoch INTEGER NOT NULL,
+    patient_alias TEXT NOT NULL,
+    receiver TEXT NOT NULL REFERENCES workers(code),
+    started_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('open','completed','void')),
+    changed_at INTEGER NOT NULL,
+    reason TEXT,
+    CHECK(from_ward <> to_ward)
+);
+CREATE UNIQUE INDEX ward_move_one_open ON ward_moves(trip) WHERE state='open';
+CREATE INDEX ward_move_inbox_idx ON ward_moves(to_ward,state,expires_at);
+CREATE TABLE ward_move_receipts(
+    seq INTEGER PRIMARY KEY,
+    move TEXT NOT NULL UNIQUE REFERENCES ward_moves(code),
+    trip TEXT NOT NULL REFERENCES trips(code),
+    from_ward TEXT NOT NULL REFERENCES wards(code),
+    to_ward TEXT NOT NULL REFERENCES wards(code),
+    first_worker TEXT NOT NULL REFERENCES workers(code),
+    first_badge TEXT NOT NULL REFERENCES badges(code),
+    first_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
+    second_worker TEXT NOT NULL REFERENCES workers(code),
+    second_badge TEXT NOT NULL REFERENCES badges(code),
+    second_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
+    patient_alias TEXT NOT NULL,
+    old_version INTEGER NOT NULL,
+    new_version INTEGER NOT NULL,
+    transferred_at INTEGER NOT NULL
+);
+CREATE INDEX ward_move_receipt_trip_idx ON ward_move_receipts(trip,seq);
 CREATE TABLE custody_receipts(
     seq INTEGER PRIMARY KEY,
     ceremony TEXT NOT NULL UNIQUE REFERENCES ceremonies(code),
@@ -186,6 +243,10 @@ CREATE TABLE event_access(
 CREATE TRIGGER receipt_immutable_update BEFORE UPDATE ON custody_receipts
 BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TRIGGER receipt_immutable_delete BEFORE DELETE ON custody_receipts
+BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER ward_receipt_immutable_update BEFORE UPDATE ON ward_move_receipts
+BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER ward_receipt_immutable_delete BEFORE DELETE ON ward_move_receipts
 BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TRIGGER event_immutable_update BEFORE UPDATE ON events
 BEGIN SELECT RAISE(ABORT,'immutable'); END;

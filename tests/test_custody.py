@@ -135,10 +135,10 @@ class Custody(Scenario):
     def test_expired_opening_is_replaced_and_receipt_integrity_can_identify_bad_stage(self):
         ready = self.ready()
         draft = self.open("ward-assister", ready["version"], "pickup", "first-open")
-        self.fault("ceremony_in_progress", self.open, "backup-ward", ready["version"], "pickup", "duplicate-open")
+        self.fault("ceremony_in_progress", self.open, "relief-ward", ready["version"], "pickup", "duplicate-open")
         self.clock.advance(draft["expires_at"] - self.clock())
         self.fault("ceremony_expired", self.confirm, "carrier-escort", "first-open")
-        latest = self.open("backup-ward", ready["version"], "pickup", "later-valid")
+        latest = self.open("relief-ward", ready["version"], "pickup", "later-valid")
         proof = self.confirm("carrier-escort", latest["ceremony"])
         with self.database.transaction(write=True) as cx:
             cx.execute("UPDATE trips SET custody_org=sender WHERE code=?", (TRIP,))

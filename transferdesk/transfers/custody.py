@@ -3,7 +3,7 @@
 from ..contract import clash, deny, identifier, missing, obj, patient_handle
 from ..credentials import proof, registry
 from ..evidence import ledger, receipts
-from . import dispatch, orders
+from . import dispatch, orders, wards
 
 CEREMONY_TTL = 180
 KINDS = {"pickup": "ready", "arrival": "in_care"}
@@ -47,8 +47,7 @@ def ready(cx, now, trip, kind):
 
 def counterpart(cx, now, identity, trip, current, kind):
     if kind == "pickup":
-        if identity.role != "ward" or identity.employer != trip["sender"]:
-            deny("起运交接须由出发机构病区经办人发起")
+        wards.require_pickup_authority(cx, now, identity, trip)
         return current["escort"]
     if identity.role != "escort" or identity.worker != current["escort"] or identity.employer != trip["carrier"]:
         deny("到达交接须由当前随车照护人发起")
@@ -89,12 +88,14 @@ def start(cx, now, identity, data):
     expiry = min(now + CEREMONY_TTL, certificate["finish"], badge["valid_until"])
     if kind == "pickup":
         expiry = min(expiry, trip["window_end"])
+    ceremony_ward = trip["current_ward"] if kind == "pickup" else None
     cx.execute(
         """INSERT INTO ceremonies(code,trip,plan,stage,trip_version,starter,starter_org,starter_epoch,
-                          starter_badge,starter_certificate,counterpart,started_at,expires_at,state,changed_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)""",
+                          starter_badge,starter_certificate,counterpart,ward,started_at,expires_at,state,changed_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)""",
         (code, trip["code"], current["code"], kind, trip["version"], identity.worker, identity.employer,
-         identity.credential_epoch, identity.badge, identity.certificate, other, now, expiry, now),
+         identity.credential_epoch, identity.badge, identity.certificate, other, ceremony_ward,
+         now, expiry, now),
     )
     ledger.append(cx, now, "custody_opened", identity.worker, code, trip=trip["code"],
                   audience=parties(trip, kind), facts={"kind": kind, "counterpart": other, "expires_at": expiry})
@@ -132,6 +133,8 @@ def finish(cx, now, identity, data):
     current = ready(cx, now, trip, kind)
     if ceremony["plan"] != current["code"]:
         clash("plan_changed", "派遣版本已改变")
+    if kind == "pickup" and ceremony["ward"] != trip["current_ward"]:
+        clash("ward_moved", "责任病区已变更，须由新病区当班经办人重新发起起运")
     validate_counterpart(identity, ceremony, trip, current)
     verify_alias(trip, data["patient_alias"])
     live = proof.stamp_live(cx, now, ceremony["starter_badge"], ceremony["starter"],
@@ -147,6 +150,12 @@ def finish(cx, now, identity, data):
         (stage, holder, identity.worker, now, trip["code"], trip["version"]),
     )
     cx.execute("UPDATE ceremonies SET state='completed',changed_at=? WHERE code=?", (now, ceremony["code"]))
+    if kind == "pickup":
+        # 起运先完成时，照护边界固定，未完成的移床不再影响本行程。
+        cx.execute(
+            "UPDATE ward_moves SET state='void',changed_at=?,reason='pickup_completed' WHERE trip=? AND state='open'",
+            (now, trip["code"]),
+        )
     if kind == "arrival":
         orders.close_assignment(cx, now, trip, "delivered")
     ledger.append(cx, now, "custody_transferred", identity.worker, ceremony["code"], trip=trip["code"],

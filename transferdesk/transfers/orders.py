@@ -63,7 +63,7 @@ def route_parties(cx, identity, destination, carrier):
 
 def create(cx, now, identity, data):
     obj(data, required=("code", "destination", "receiver", "patient_alias", "carrier", "window_start",
-                        "window_end", "equipment"))
+                        "window_end", "equipment"), optional=("ward",))
     if identity.role != "planner":
         deny()
     code = identifier(data["code"], "转运编号")
@@ -72,19 +72,23 @@ def create(cx, now, identity, data):
     requirements = equipment(data["equipment"])
     goal, carrier = route_parties(cx, identity, data["destination"], data["carrier"])
     receiver = validate_receiver(cx, goal["code"], data["receiver"], start, end)
+    ward_code = None
+    if "ward" in data:
+        ward_code = registry.ward_of_facility(cx, data["ward"], identity.employer)["code"]
     if cx.execute("SELECT 1 FROM trips WHERE code=?", (code,)).fetchone():
         clash("trip_exists", "转运编号已存在")
     cx.execute(
         """INSERT INTO trips(code,sender,destination,receiver,patient_alias,carrier,window_start,
-                              window_end,equipment,stage,custody_org,created_at,changed_at)
-           VALUES(?,?,?,?,?,?,?,?,?,'requested',?,?,?)""",
+                              window_end,equipment,stage,custody_org,current_ward,created_at,changed_at)
+           VALUES(?,?,?,?,?,?,?,?,?,'requested',?,?,?,?)""",
         (code, identity.employer, goal["code"], receiver, patient, carrier["code"], start, end,
-         compact(requirements), identity.employer, now, now),
+         compact(requirements), identity.employer, ward_code, now, now),
     )
     ledger.append(cx, now, "trip_requested", identity.worker, code, trip=code, audience=(
         identity.employer, carrier["code"], goal["code"],
-    ), facts={"equipment": requirements, "version": 1, "window_start": start, "window_end": end})
-    return {"trip": code, "stage": "requested", "version": 1}
+    ), facts={"equipment": requirements, "version": 1, "window_start": start, "window_end": end,
+              **({"ward": ward_code} if ward_code else {})})
+    return {"trip": code, "stage": "requested", "version": 1, **({"ward": ward_code} if ward_code else {})}
 
 
 def close_assignment(cx, now, row, reason):
@@ -94,6 +98,10 @@ def close_assignment(cx, now, row, reason):
                    (now, reason, current))
     cx.execute(
         """UPDATE ceremonies SET state='void',changed_at=?,reason=? WHERE trip=? AND state='open'""",
+        (now, reason, row["code"]),
+    )
+    cx.execute(
+        """UPDATE ward_moves SET state='void',changed_at=?,reason=? WHERE trip=? AND state='open'""",
         (now, reason, row["code"]),
     )
 

@@ -54,6 +54,56 @@ def check_stage(cx, trip):
         version = fact["new_version"]
     if expected_org != trip["custody_org"] or expected_worker != trip["custody_worker"]:
         return issue("custody_owner", trip["code"])
+    return check_ward_chain(cx, trip)
+
+
+def check_ward_chain(cx, trip):
+    moves = cx.execute(
+        "SELECT * FROM ward_move_receipts WHERE trip=? ORDER BY seq", (trip["code"],),
+    ).fetchall()
+    expected = trip["current_ward"]
+    for fact in reversed(moves):
+        if expected is None or fact["to_ward"] != expected:
+            return issue("ward_chain", trip["code"])
+        expected = fact["from_ward"]
+    if moves and expected is None:
+        return issue("ward_chain", trip["code"])
+    for fact in moves:
+        move = cx.execute("SELECT * FROM ward_moves WHERE code=?", (fact["move"],)).fetchone()
+        if (not move or move["state"] != "completed" or move["trip"] != trip["code"]
+                or move["from_ward"] != fact["from_ward"] or move["to_ward"] != fact["to_ward"]
+                or move["starter"] != fact["first_worker"] or move["receiver"] != fact["second_worker"]
+                or move["trip_version"] != fact["old_version"]
+                or fact["new_version"] != fact["old_version"] + 1
+                or fact["patient_alias"] != trip["patient_alias"]):
+            return issue("ward_receipt_stamp", trip["code"])
+        for side in ("first", "second"):
+            person = fact[f"{side}_worker"]
+            credential = cx.execute(
+                "SELECT worker FROM worker_certificates WHERE code=?", (fact[f"{side}_certificate"],),
+            ).fetchone()
+            badge = cx.execute("SELECT worker FROM badges WHERE code=?", (fact[f"{side}_badge"],)).fetchone()
+            if credential is None or badge is None or credential["worker"] != person or badge["worker"] != person:
+                return issue("ward_receipt_identity_mismatch", trip["code"])
+        wards = cx.execute(
+            "SELECT facility FROM wards WHERE code=? OR code=?", (fact["from_ward"], fact["to_ward"]),
+        ).fetchall()
+        if len(wards) != 2 or {row["facility"] for row in wards} != {trip["sender"]}:
+            return issue("ward_scope", trip["code"])
+        events = cx.execute(
+            """SELECT actor,at FROM events WHERE trip=? AND subject=? AND action='ward_move_confirmed'""",
+            (trip["code"], fact["move"]),
+        ).fetchall()
+        if len(events) != 1 or events[0]["actor"] != fact["second_worker"] or events[0]["at"] != fact["transferred_at"]:
+            return issue("ward_receipt_without_event", trip["code"])
+    open_move = cx.execute(
+        "SELECT * FROM ward_moves WHERE trip=? AND state='open' LIMIT 1", (trip["code"],),
+    ).fetchone()
+    if open_move is not None:
+        if open_move["trip_version"] != trip["version"]:
+            return issue("stale_open_move", trip["code"])
+        if open_move["to_ward"] == open_move["from_ward"]:
+            return issue("ward_scope", trip["code"])
     return None
 
 
@@ -63,7 +113,7 @@ def inspect(cx):
     related = cx.execute("PRAGMA foreign_key_check").fetchone()
     counts = {
         table: cx.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-        for table in ("employers", "workers", "trips", "plans", "custody_receipts")
+        for table in ("employers", "workers", "trips", "plans", "custody_receipts", "ward_move_receipts")
     }
     problems = []
     for trip in cx.execute("SELECT * FROM trips ORDER BY code"):

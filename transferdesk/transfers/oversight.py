@@ -65,6 +65,11 @@ def revoke_impact(cx, now, kind, code, reason):
                WHERE state='open' AND (starter=? OR counterpart=?)""",
             (now, reason, code, code),
         )
+        cx.execute(
+            """UPDATE ward_moves SET state='void',changed_at=?,reason=?
+               WHERE state='open' AND (starter=? OR receiver=?)""",
+            (now, reason, code, code),
+        )
     return changed
 
 
@@ -77,6 +82,11 @@ def retire_badge(cx, now, badge):
            WHERE starter_badge=? AND state='open'""",
         (now, badge),
     ).rowcount
+    cx.execute(
+        """UPDATE ward_moves SET state='void',changed_at=?,reason='badge_retired'
+           WHERE starter_badge=? AND state='open'""",
+        (now, badge),
+    )
     affected = cx.execute(
         """SELECT t.* FROM trips t JOIN acknowledgments a ON t.current_plan=a.plan
            WHERE a.badge=? AND t.stage IN ('assigned','ready','in_care') ORDER BY t.code""",
@@ -146,6 +156,11 @@ def withdraw_qualification(cx, now, kind, revoked):
     if kind == "worker":
         cx.execute(
             """UPDATE ceremonies SET state='void',changed_at=?,reason=?
+               WHERE state='open' AND starter_certificate=?""",
+            (now, reason, certificate),
+        )
+        cx.execute(
+            """UPDATE ward_moves SET state='void',changed_at=?,reason=?
                WHERE state='open' AND starter_certificate=?""",
             (now, reason, certificate),
         )

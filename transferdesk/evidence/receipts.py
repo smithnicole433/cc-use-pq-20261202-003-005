@@ -1,6 +1,7 @@
 """冻结双边实名签认及其当时的责任边界。"""
 
 from ..contract import integer
+from ..credentials import registry
 
 
 def record(cx, now, ceremony, trip, identity, to_employer):
@@ -36,8 +37,13 @@ def visible(cx, identity, trip, marker, count):
         key = identity.employer
         visibility = (key, key, key)
     elif identity.role == "ward":
-        clause = "sender=? AND stage='pickup'"
-        visibility = (identity.employer,)
+        if registry.facility_uses_wards(cx, identity.employer):
+            # 病区只能回看自己实际完成的签认。
+            clause = "sender=? AND stage='pickup' AND (first_worker=? OR second_worker=?)"
+            visibility = (identity.employer, identity.worker, identity.worker)
+        else:
+            clause = "sender=? AND stage='pickup'"
+            visibility = (identity.employer,)
     elif identity.role == "receiver":
         clause = "second_worker=? AND stage='arrival'"
         visibility = (identity.worker,)

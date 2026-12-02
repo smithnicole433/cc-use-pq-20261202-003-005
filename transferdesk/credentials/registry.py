@@ -35,6 +35,43 @@ def employer(cx, code, *, kinds=None, active=True):
     return row
 
 
+def find_ward(cx, code):
+    row = cx.execute("SELECT * FROM wards WHERE code=?", (identifier(code, "病区编号"),)).fetchone()
+    if row is None:
+        missing()
+    return row
+
+
+def facility_uses_wards(cx, facility):
+    return cx.execute("SELECT 1 FROM wards WHERE facility=? LIMIT 1", (facility,)).fetchone() is not None
+
+
+def ward_of_facility(cx, code, facility):
+    row = find_ward(cx, code)
+    if row["facility"] != facility:
+        deny("病区不属于当前医院")
+    return row
+
+
+def current_duty(cx, worker, ward, now):
+    return cx.execute(
+        """SELECT * FROM ward_duties WHERE worker=? AND ward=? AND started_at<=?
+           AND ended_at IS NULL LIMIT 1""",
+        (worker, ward, now),
+    ).fetchone()
+
+
+def duty_wards(cx, worker, now):
+    return [row["ward"] for row in cx.execute(
+        "SELECT ward FROM ward_duties WHERE worker=? AND started_at<=? AND ended_at IS NULL ORDER BY ward",
+        (worker, now),
+    ).fetchall()]
+
+
+def on_duty(cx, worker, ward, now):
+    return current_duty(cx, worker, ward, now) is not None
+
+
 def register_employer(cx, now, data):
     obj(data, required=("code", "label", "kind", "region"))
     code = identifier(data["code"], "机构编号")
@@ -47,6 +84,21 @@ def register_employer(cx, now, data):
         (code, label, kind, region),
     )
     ledger.append(cx, now, "employer_added", "registry", code, audience=(code,), facts={"kind": kind})
+    return code
+
+
+def register_ward(cx, now, data):
+    obj(data, required=("code", "facility", "label"))
+    code = identifier(data["code"], "病区编号")
+    facility = employer(cx, identifier(data["facility"], "所属医院"), kinds={"facility"})
+    label = text(data["label"], "病区名称")
+    unique(cx, "wards", code)
+    cx.execute(
+        "INSERT INTO wards(code,facility,label,created_at) VALUES(?,?,?,?)",
+        (code, facility["code"], label, now),
+    )
+    ledger.append(cx, now, "ward_added", "registry", code, audience=(facility["code"],),
+                  facts={"facility": facility["code"]})
     return code
 
 
@@ -116,6 +168,7 @@ def register_certificate(cx, now, data, kind):
 def import_roster(cx, now, data):
     groups = {
         "employers": register_employer,
+        "wards": register_ward,
         "workers": register_worker,
         "vehicles": register_vehicle,
         "worker_certificates": lambda conn, at, item: register_certificate(conn, at, item, "worker"),

@@ -50,6 +50,7 @@ class Scenario(unittest.TestCase):
             ("backup-driver", "demo-carrier", "driver"),
             ("backup-escort", "demo-carrier", "escort"),
             ("backup-ward", "demo-facility", "ward"),
+            ("relief-ward", "demo-facility", "ward"),
             ("backup-receiver", "demo-home", "receiver"),
             ("carrier-auditor", "demo-carrier", "auditor"),
             ("other-auditor", "other-facility", "auditor"),
@@ -69,8 +70,48 @@ class Scenario(unittest.TestCase):
             manifest["vehicle_certificates"].append(
                 {"code": "cert-" + code, "vehicle": code, "start": EPOCH - 3600, "finish": EPOCH + 60_000},
             )
+        manifest["wards"] = [
+            {"code": "demo-ward-a", "facility": "demo-facility", "label": "演示住院病区"},
+            {"code": "demo-ward-b", "facility": "demo-facility", "label": "演示等待区"},
+        ]
         self.gateway.import_roster(manifest)
         self.badges = {row["code"]: self.badge(row["code"]) for row in manifest["workers"]}
+        self.gateway.command(self.signed("ward-planner", "start-duty", {
+            "ward": "demo-ward-a", "worker": "ward-assister", "duty": "duty-demo-a",
+        }))
+        self.gateway.command(self.signed("ward-planner", "start-duty", {
+            "ward": "demo-ward-a", "worker": "relief-ward", "duty": "duty-demo-a-relief",
+        }))
+        self.gateway.command(self.signed("ward-planner", "start-duty", {
+            "ward": "demo-ward-b", "worker": "backup-ward", "duty": "duty-demo-b",
+        }))
+
+    def ward_roster(self):
+        """合成内部病区、两班经办与无病区医院，供移床测试使用。"""
+        return {
+            "employers": [
+                {"code": "ward-hospital", "label": "分区医院", "kind": "facility", "region": "demo-region"},
+                {"code": "plain-hospital", "label": "无病区医院", "kind": "facility", "region": "demo-region"},
+            ],
+            "wards": [
+                {"code": "ward-one", "facility": "ward-hospital", "label": "住院病区一"},
+                {"code": "ward-two", "facility": "ward-hospital", "label": "出院等待区二"},
+            ],
+            "workers": [
+                {"code": "wh-planner", "employer": "ward-hospital", "role": "planner", "display": "预约人"},
+                {"code": "wh-auditor", "employer": "ward-hospital", "role": "auditor", "display": "审计员"},
+                {"code": "nurse-a", "employer": "ward-hospital", "role": "ward", "display": "甲班甲区"},
+                {"code": "nurse-a2", "employer": "ward-hospital", "role": "ward", "display": "夜班甲区"},
+                {"code": "nurse-b", "employer": "ward-hospital", "role": "ward", "display": "乙区经办"},
+                {"code": "plain-ward", "employer": "plain-hospital", "role": "ward", "display": "综合病区"},
+                {"code": "plain-planner", "employer": "plain-hospital", "role": "planner", "display": "预约人"},
+            ],
+            "worker_certificates": [
+                {"code": "cert-" + code, "worker": code, "start": EPOCH - 3600, "finish": EPOCH + 60_000}
+                for code in ("wh-planner", "wh-auditor", "nurse-a", "nurse-a2", "nurse-b",
+                             "plain-ward", "plain-planner")
+            ],
+        }
 
     def badge(self, who, code=None, lifetime=36_000):
         result = self.gateway.issue_badge({
@@ -96,11 +137,15 @@ class Scenario(unittest.TestCase):
         return raised.exception
 
     def trip_document(self, code=TRIP, **options):
-        return {
+        document = {
             "code": code, "destination": "demo-home", "receiver": "home-receiver",
             "patient_alias": PATIENT, "carrier": "demo-carrier", "window_start": self.clock(),
-            "window_end": self.clock() + 1200, "equipment": ["stretcher"], **options,
+            "window_end": self.clock() + 1200, "equipment": ["stretcher"], "ward": "demo-ward-a",
         }
+        document.update(options)
+        if document.get("ward") is None:
+            document.pop("ward", None)
+        return document
 
     def new_trip(self, code=TRIP, **options):
         return self.act("ward-planner", "request-trip", self.trip_document(code, **options))
